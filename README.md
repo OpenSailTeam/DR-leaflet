@@ -43,6 +43,26 @@ Each public lot JSON object should include:
 
 `svgId` must match the SVG element `id` assigned to that lot in Webflow CMS.
 
+## Lot Cards
+
+Hovering or keyboard-focusing a lot shows a read-only preview card beside it. Clicking
+(or tapping, or pressing Enter on) a lot pins the full card with the CTA button and a
+close button; Escape, the close button, or a click on the map background closes it.
+The card is positioned inside the map on whichever side of the lot has room, so the map
+itself never moves when a card opens.
+
+## Loading
+
+`drmaps-loader.js` starts the map SVG and the hidden list's second page downloading
+immediately, in parallel with Leaflet and the runtime, and shows a "Loading map…" message
+in `#dr-lot-map` until the map renders.
+
+The SVG's background `<image>` is a Webflow asset. The runtime loads the smallest of
+Webflow's resized copies (`name-p-800.avif`, `name-p-1600.avif`, …) that is sharp at the
+current zoom and swaps in a larger copy when the visitor zooms in. If a resized copy is
+missing it falls back to the original. Set `data-responsive-background="false"` on
+`#dr-lot-map` to always load the original.
+
 ## jsDelivr URL
 
 Use `@main` only for staging. Production embeds should point to an immutable version tag after pushing this directory to its own public GitHub repository.
@@ -50,6 +70,10 @@ Use `@main` only for staging. Production embeds should point to an immutable ver
 ```html
 <script src="https://cdn.jsdelivr.net/gh/OpenSailTeam/DR-leaflet@TAG/drmaps-loader.js"></script>
 ```
+
+Pin `data-svg-url` to the same tag or commit. jsDelivr caches `@main` URLs for only 12
+hours and has to resolve the branch on GitHub after that, which adds a slow request to
+the first visit; tag and commit URLs are cached permanently.
 
 Staging can use:
 

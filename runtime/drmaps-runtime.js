@@ -12,6 +12,9 @@
   var CONFIG_ID = "dr-map-config";
   var LOTS_DATA_ID = "dr-lots-data";
   var LEGACY_LOT_SELECTOR = ".dr-lot[data-lot-slug]";
+  var XLINK_NS = "http://www.w3.org/1999/xlink";
+  // Widths of the resized copies Webflow generates for uploaded images.
+  var WEBFLOW_IMAGE_WIDTHS = [500, 800, 1080, 1600, 2000, 2600, 3200];
 
   function bootstrapRuntime() {
     if (runtimeState.booted) return;
@@ -117,9 +120,15 @@
 
     mapEl.classList.add("dr-map");
     if (!mapEl.style.minHeight) mapEl.style.minHeight = "560px";
+    mapEl.setAttribute("data-drmaps-state", "loading");
 
-    loadLotsData(mapEl, options)
-      .then(function (lotData) {
+    // The lot pages and the SVG don't depend on each other, so download them together.
+    var svgTextPromise = mapData.svgUrl ? fetchText(mapData.svgUrl) : Promise.resolve("");
+
+    Promise.all([loadLotsData(mapEl, options), svgTextPromise])
+      .then(function (results) {
+        var lotData = results[0];
+        var svgText = results[1];
         var lots = lotData.lots;
         var state = {
           mapId: mapId,
@@ -142,6 +151,7 @@
 
         if (!mapData.svgUrl) {
           warn(state, "Missing SVG URL for Discovery Ridge map.");
+          mapEl.setAttribute("data-drmaps-state", "error");
           return false;
         }
 
@@ -162,65 +172,66 @@
           map.invalidateSize();
         });
 
-        return fetch(mapData.svgUrl)
-          .then(function (response) {
-            if (!response.ok) throw new Error("Failed to fetch SVG: " + response.status);
-            return response.text();
-          })
-          .then(function (svgText) {
-            var parsed = parseSvg(svgText);
-            var svg = parsed.svg;
-            var viewBox = parseViewBox(mapData.viewBox || svg.getAttribute("viewBox"));
-            var width = parseLength(svg.getAttribute("width")) || mapData.width;
-            var height = parseLength(svg.getAttribute("height")) || mapData.height;
+        var parsed = parseSvg(svgText);
+        var svg = parsed.svg;
+        var viewBox = parseViewBox(mapData.viewBox || svg.getAttribute("viewBox"));
+        var width = parseLength(svg.getAttribute("width")) || mapData.width;
+        var height = parseLength(svg.getAttribute("height")) || mapData.height;
 
-            if (!viewBox && width && height) {
-              viewBox = { minX: 0, minY: 0, width: width, height: height };
-            }
-            if (!viewBox) {
-              viewBox = { minX: 0, minY: 0, width: 1000, height: 1000 };
-              warn(state, "SVG missing viewBox and size; using 1000x1000 fallback bounds.");
-            }
+        if (!viewBox && width && height) {
+          viewBox = { minX: 0, minY: 0, width: width, height: height };
+        }
+        if (!viewBox) {
+          viewBox = { minX: 0, minY: 0, width: 1000, height: 1000 };
+          warn(state, "SVG missing viewBox and size; using 1000x1000 fallback bounds.");
+        }
 
-            svg.setAttribute("viewBox", [viewBox.minX, viewBox.minY, viewBox.width, viewBox.height].join(" "));
-            svg.setAttribute("width", viewBox.width);
-            svg.setAttribute("height", viewBox.height);
-            svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+        svg.setAttribute("viewBox", [viewBox.minX, viewBox.minY, viewBox.width, viewBox.height].join(" "));
+        svg.setAttribute("width", viewBox.width);
+        svg.setAttribute("height", viewBox.height);
+        svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
 
-            var bounds = window.L.latLngBounds([
-              [viewBox.minY, viewBox.minX],
-              [viewBox.minY + viewBox.height, viewBox.minX + viewBox.width],
-            ]);
+        var bounds = window.L.latLngBounds([
+          [viewBox.minY, viewBox.minX],
+          [viewBox.minY + viewBox.height, viewBox.minX + viewBox.width],
+        ]);
 
-            var overlay = window.L.svgOverlay(svg, bounds, { interactive: true });
-            overlay.addTo(map);
-            fitMap(map, bounds, mapEl, options);
-            map.setMaxBounds(bounds.pad(1.0));
+        // Must run before the SVG joins the page, which is when the browser starts
+        // downloading the full-size background image.
+        var background = createBackgroundController(svg, mapEl, options);
 
-            var svgRoot = overlay.getElement();
-            state.svgRoot = svgRoot;
-            prepareSvgForMap(svgRoot);
-            validateAndIndexSvg(state, svgRoot);
-            bindLotEvents(state, config);
-            addStatusDots(state, config);
-            addLegend(state, config);
-            bindExternalFocusHandlers(state, config);
-            openDeepLinkedLot(state, config);
+        var overlay = window.L.svgOverlay(svg, bounds, { interactive: true });
+        overlay.addTo(map);
+        fitMap(map, bounds, mapEl, options);
+        map.setMaxBounds(bounds.pad(1.0));
 
-            if (typeof options.onReady === "function") {
-              options.onReady({
-                map: map,
-                lots: lots.slice(),
-                warnings: state.warnings.slice(),
-                lotDataPagesLoaded: state.lotDataPagesLoaded,
-              });
-            }
+        var svgRoot = overlay.getElement();
+        state.svgRoot = svgRoot;
+        prepareSvgForMap(svgRoot);
+        background.update();
+        map.on("zoomend", background.update);
+        mapEl.setAttribute("data-drmaps-state", "ready");
+        validateAndIndexSvg(state, svgRoot);
+        bindLotEvents(state, config);
+        addStatusDots(state, config);
+        addLegend(state, config);
+        bindExternalFocusHandlers(state, config);
+        openDeepLinkedLot(state, config);
 
-            return true;
+        if (typeof options.onReady === "function") {
+          options.onReady({
+            map: map,
+            lots: lots.slice(),
+            warnings: state.warnings.slice(),
+            lotDataPagesLoaded: state.lotDataPagesLoaded,
           });
+        }
+
+        return true;
       })
       .catch(function (err) {
         mapEl.removeAttribute("data-drmaps-initialized");
+        mapEl.setAttribute("data-drmaps-state", "error");
         console.error("DRMaps SVG map failed", err);
       });
 
@@ -282,11 +293,7 @@
       }
 
       visited[normalizedUrl] = true;
-      return fetch(normalizedUrl, { credentials: "same-origin" })
-        .then(function (response) {
-          if (!response.ok) throw new Error("HTTP " + response.status);
-          return response.text();
-        })
+      return fetchText(normalizedUrl, { credentials: "same-origin" })
         .then(function (html) {
           var doc = new DOMParser().parseFromString(html, "text/html");
           var pageLots = getLotsData(doc);
@@ -306,17 +313,36 @@
     return loadNext(getNextLotsPageUrl(document, window.location.href, options));
   }
 
+  // Reuses the request drmaps-loader.js already started for this URL, if there is one.
+  function fetchText(url, init) {
+    var loaderState = window.__DRMapsLoaderState;
+    var prefetched = loaderState && loaderState.prefetch && loaderState.prefetch[url];
+    if (prefetched) {
+      delete loaderState.prefetch[url];
+      return prefetched.catch(function () {
+        return requestText(url, init);
+      });
+    }
+    return requestText(url, init);
+  }
+
+  function requestText(url, init) {
+    return fetch(url, init).then(function (response) {
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      return response.text();
+    });
+  }
+
   function shouldLoadPaginatedLots(mapEl, options) {
-    var value = firstDefined(
-      options.loadPaginatedLots,
-      options.loadAllLots,
-      mapEl.dataset.loadPaginatedLots,
-      mapEl.dataset.loadAllLots,
-      mapEl.dataset.drLoadPaginatedLots
+    return isEnabled(
+      firstDefined(
+        options.loadPaginatedLots,
+        options.loadAllLots,
+        mapEl.dataset.loadPaginatedLots,
+        mapEl.dataset.loadAllLots,
+        mapEl.dataset.drLoadPaginatedLots
+      )
     );
-    if (value === null) return true;
-    var normalized = String(value).trim().toLowerCase();
-    return normalized !== "false" && normalized !== "0" && normalized !== "no";
   }
 
   function getNextLotsPageUrl(root, baseUrl, options) {
@@ -476,6 +502,7 @@
 
   function validateAndIndexSvg(state, svgRoot) {
     var seenSvgIds = Object.create(null);
+    var elementsById = indexSvgElementsById(svgRoot);
     var shapeCount = 0;
 
     state.lots.forEach(function (lot) {
@@ -490,7 +517,7 @@
       }
       seenSvgIds[lot.svgId] = true;
 
-      var shape = findSvgElementById(svgRoot, lot.svgId);
+      var shape = elementsById[lot.svgId];
       if (!shape) {
         warn(state, "CMS lot SVG ID has no matching SVG element: " + lot.svgId);
         return;
@@ -545,7 +572,11 @@
     if (lot.slug) state.shapesBySlug[lot.slug] = shape;
     if (shapeId && !state.shapesBySvgId[shapeId]) state.shapesBySvgId[shapeId] = shape;
     shape.classList.add("dr-lot");
-    shape.style.pointerEvents = "all";
+    // Lot shapes are unfilled outlines, so hit-test their interior regardless of fill. Not
+    // "all": that also counts the stroke, and the artwork's lots carry an invisible ~29-unit
+    // stroke that spills over their neighbours. Hover styles then change the stroke width,
+    // so the lot under a still cursor kept flipping between two neighbours every frame.
+    shape.style.pointerEvents = "fill";
     shape.setAttribute("tabindex", "0");
     shape.setAttribute("role", "button");
     shape.setAttribute("aria-label", lot.name || lot.slug || lot.svgId || shapeId);
@@ -557,11 +588,8 @@
   }
 
   function bindLotEvents(state, config) {
-    var popup = createLotPopupController(state, config);
-
-    function openShape(shape, lot, lock) {
-      return popup.open(shape, lot, !!lock);
-    }
+    var card = createLotCardController(state, config);
+    var hoverEvents = typeof window.PointerEvent === "function" ? ["pointerenter", "pointerleave"] : ["mouseenter", "mouseleave"];
 
     state.openLotBySlug = function openLotBySlug(slug) {
       var key = normalizeSlug(slug);
@@ -582,7 +610,7 @@
       if (!shape || !lot) return false;
       var center = getShapeCenter(shape);
       if (center) state.map.panTo(window.L.latLng(center.y, center.x), { animate: true });
-      return openShape(shape, lot, true);
+      return card.pin(shape, lot);
     }
 
     state.boundLots.forEach(function (lot) {
@@ -590,40 +618,170 @@
       if (!shape || !lot || shape.getAttribute("data-dr-events-bound") === "true") return;
       shape.setAttribute("data-dr-events-bound", "true");
       shape.setAttribute("aria-expanded", "false");
+      shape.setAttribute("aria-controls", card.id);
 
-      shape.addEventListener("mouseenter", function () {
+      shape.addEventListener(hoverEvents[0], function (event) {
+        // Touch has no hover; a tap goes straight to the click handler and pins the card.
+        if (event.pointerType === "touch") return;
         shape.classList.add("is-hovered");
-        popup.onShapeEnter(shape, lot);
+        card.preview(shape, lot);
       });
-      shape.addEventListener("mouseleave", function () {
+      shape.addEventListener(hoverEvents[1], function () {
         shape.classList.remove("is-hovered");
-        popup.onShapeLeave(shape);
+        card.endPreview(shape);
+      });
+      shape.addEventListener("focus", function () {
+        card.preview(shape, lot);
+      });
+      shape.addEventListener("blur", function () {
+        card.endPreview(shape);
       });
       shape.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
-        popup.toggle(shape, lot);
+        // Dragging the map and releasing over a lot still fires click; that should only pan.
+        if (state.map.dragging && state.map.dragging.moved()) return;
+        card.toggle(shape, lot);
       });
       shape.addEventListener("keydown", function (event) {
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
-        popup.toggle(shape, lot);
+        card.toggle(shape, lot, { focusCard: true });
       });
     });
 
     state.map.on("click", function () {
-      popup.close();
+      card.close();
     });
   }
 
-  function createLotPopupController(state, config) {
-    var lockedShape = null;
+  // One lot card, drawn inside the map container and positioned next to its lot on
+  // whichever side has room. Hover/focus shows a read-only preview; click, Enter, or tap
+  // pins the full card. Unlike a Leaflet popup with autoPan, showing the card never moves
+  // the map, so lots don't slide out from under the cursor while hovering.
+  function createLotCardController(state, config) {
+    var mapEl = state.mapEl;
+    var map = state.map;
+    var layer = document.createElement("div");
+    var HIDE_DELAY_MS = 90;
+    var GAP = 12;
+    var EDGE = 8;
+    var shownShape = null;
+    var pinnedShape = null;
     var hoveredShape = null;
-    var overPopup = false;
     var hideTimer = null;
-    var boundPopupEl = null;
-    var popup = null;
-    var HIDE_DELAY_MS = 120;
+    var frame = null;
+
+    layer.className = "dr-lot-tip";
+    layer.id = state.mapId + "-lot-card";
+    layer.hidden = true;
+    mapEl.appendChild(layer);
+    window.L.DomEvent.disableClickPropagation(layer);
+    window.L.DomEvent.disableScrollPropagation(layer);
+
+    layer.addEventListener("click", function (event) {
+      if (!event.target.closest("[data-dr-card-close]")) return;
+      event.preventDefault();
+      close();
+    });
+
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && pinnedShape) close();
+    });
+
+    map.on("move resize", schedulePosition);
+    map.on("zoomstart", function () {
+      layer.classList.add("is-zooming");
+    });
+    map.on("zoomend", function () {
+      layer.classList.remove("is-zooming");
+      position();
+    });
+
+    function preview(shape, lot) {
+      hoveredShape = shape;
+      clearHideTimer();
+      if (pinnedShape) return;
+      render(shape, lot, false);
+    }
+
+    function endPreview(shape) {
+      if (hoveredShape === shape) hoveredShape = null;
+      if (pinnedShape || shownShape !== shape) return;
+      clearHideTimer();
+      // A short grace period keeps the card from flashing while the cursor crosses the
+      // gap between two neighbouring lots.
+      hideTimer = window.setTimeout(function () {
+        hideTimer = null;
+        if (!pinnedShape && !hoveredShape) hide();
+      }, HIDE_DELAY_MS);
+    }
+
+    function pin(shape, lot, options) {
+      if (pinnedShape && pinnedShape !== shape) setPinned(pinnedShape, false);
+      pinnedShape = shape;
+      setPinned(shape, true);
+      render(shape, lot, true);
+      if (options && options.focusCard && typeof layer.focus === "function") layer.focus({ preventScroll: true });
+      return true;
+    }
+
+    function toggle(shape, lot, options) {
+      if (pinnedShape !== shape) return pin(shape, lot, options);
+      setPinned(shape, false);
+      pinnedShape = null;
+      if (hoveredShape === shape) {
+        render(shape, lot, false);
+      } else {
+        hide();
+      }
+      return true;
+    }
+
+    function close() {
+      var shape = pinnedShape;
+      var hadFocus = layer.contains(document.activeElement);
+      if (shape) setPinned(shape, false);
+      pinnedShape = null;
+      hoveredShape = null;
+      hide();
+      if (shape && hadFocus && typeof shape.focus === "function") shape.focus();
+    }
+
+    function render(shape, lot, pinned) {
+      clearHideTimer();
+      var status = getStatusMeta(lot.status, config);
+      layer.innerHTML = buildLotCardHtml(lot, config, { pinned: pinned });
+      layer.style.setProperty("--dr-status-color", status.color || "#4fa5cc");
+      layer.classList.toggle("is-pinned", pinned);
+      if (pinned) {
+        layer.setAttribute("role", "dialog");
+        layer.setAttribute("aria-label", lot.name || lot.slug || "Lot details");
+        layer.setAttribute("tabindex", "-1");
+      } else {
+        layer.removeAttribute("role");
+        layer.removeAttribute("aria-label");
+        layer.removeAttribute("tabindex");
+      }
+      var image = layer.querySelector("img");
+      if (image) image.addEventListener("load", schedulePosition, { once: true });
+      shownShape = shape;
+      layer.hidden = false;
+      position();
+    }
+
+    function hide() {
+      clearHideTimer();
+      shownShape = null;
+      layer.hidden = true;
+      layer.innerHTML = "";
+      layer.classList.remove("is-pinned");
+    }
+
+    function setPinned(shape, pinned) {
+      shape.classList.toggle("is-active", pinned);
+      shape.setAttribute("aria-expanded", pinned ? "true" : "false");
+    }
 
     function clearHideTimer() {
       if (!hideTimer) return;
@@ -631,148 +789,72 @@
       hideTimer = null;
     }
 
-    function onPopupMouseEnter() {
-      overPopup = true;
-      clearHideTimer();
-    }
-
-    function onPopupMouseLeave() {
-      overPopup = false;
-      scheduleHide();
-    }
-
-    function getActivePopupElement() {
-      if (!popup || typeof popup.getElement !== "function") return null;
-      return popup.getElement();
-    }
-
-    function bindPopupHoverHandlers() {
-      var popupEl = getActivePopupElement();
-      if (!popupEl || popupEl === boundPopupEl) return;
-      if (boundPopupEl) {
-        boundPopupEl.removeEventListener("mouseenter", onPopupMouseEnter);
-        boundPopupEl.removeEventListener("mouseleave", onPopupMouseLeave);
-      }
-      boundPopupEl = popupEl;
-      popupEl.addEventListener("mouseenter", onPopupMouseEnter);
-      popupEl.addEventListener("mouseleave", onPopupMouseLeave);
-    }
-
-    function ensurePopup() {
-      if (popup) return popup;
-      popup = window.L.popup({
-        closeButton: false,
-        autoPan: true,
-        offset: [0, -8],
-        className: "dr-lot-popup-shell",
+    function schedulePosition() {
+      if (layer.hidden || frame) return;
+      frame = window.requestAnimationFrame(function () {
+        frame = null;
+        position();
       });
-      popup.on("remove", function () {
-        if (boundPopupEl) {
-          boundPopupEl.removeEventListener("mouseenter", onPopupMouseEnter);
-          boundPopupEl.removeEventListener("mouseleave", onPopupMouseLeave);
-          boundPopupEl = null;
-        }
-        overPopup = false;
-        if (lockedShape) {
-          lockedShape.classList.remove("is-active");
-          setShapeExpanded(lockedShape, false);
-        }
-        lockedShape = null;
-      });
-      state.popup = popup;
-      return popup;
     }
 
-    function open(shape, lot, lock) {
-      if (!shape || !lot) return false;
-      clearHideTimer();
-      ensurePopup()
-        .setLatLng(getPopupLatLng(shape, state.map))
-        .setContent(buildLotCardHtml(lot, config))
-        .openOn(state.map);
-      bindPopupHoverHandlers();
-      if (!boundPopupEl) window.setTimeout(bindPopupHoverHandlers, 0);
-      setShapeExpanded(shape, true);
+    function position() {
+      if (layer.hidden || !shownShape) return;
+      var mapRect = mapEl.getBoundingClientRect();
+      var shapeRect = shownShape.getBoundingClientRect();
+      var width = mapEl.clientWidth;
+      var height = mapEl.clientHeight;
+      var left = shapeRect.left - mapRect.left - mapEl.clientLeft;
+      var top = shapeRect.top - mapRect.top - mapEl.clientTop;
+      var right = left + shapeRect.width;
+      var bottom = top + shapeRect.height;
 
-      if (lock) {
-        if (lockedShape && lockedShape !== shape) {
-          lockedShape.classList.remove("is-active");
-          setShapeExpanded(lockedShape, false);
-        }
-        lockedShape = shape;
-        shape.classList.add("is-active");
+      // The lot has been panned out of view; keep the card with it.
+      var offscreen = right < 0 || bottom < 0 || left > width || top > height;
+      layer.style.visibility = offscreen ? "hidden" : "";
+      if (offscreen) return;
+
+      var cardWidth = layer.offsetWidth;
+      var cardHeight = layer.offsetHeight;
+      var centerX = (left + right) / 2;
+      var centerY = (top + bottom) / 2;
+      var fits = {
+        top: top - GAP - cardHeight >= EDGE,
+        bottom: bottom + GAP + cardHeight <= height - EDGE,
+        right: right + GAP + cardWidth <= width - EDGE,
+        left: left - GAP - cardWidth >= EDGE,
+      };
+      var placement = fits.top ? "top" : fits.bottom ? "bottom" : fits.right ? "right" : fits.left ? "left" : top > height - bottom ? "top" : "bottom";
+
+      var x;
+      var y;
+      if (placement === "top" || placement === "bottom") {
+        x = centerX - cardWidth / 2;
+        y = placement === "top" ? top - GAP - cardHeight : bottom + GAP;
+      } else {
+        x = placement === "left" ? left - GAP - cardWidth : right + GAP;
+        y = centerY - cardHeight / 2;
       }
+      x = clamp(x, EDGE, Math.max(EDGE, width - cardWidth - EDGE));
+      y = clamp(y, EDGE, Math.max(EDGE, height - cardHeight - EDGE));
 
-      return true;
+      layer.setAttribute("data-placement", placement);
+      layer.style.transform = "translate(" + Math.round(x) + "px," + Math.round(y) + "px)";
+      layer.style.setProperty("--dr-arrow-x", Math.round(clamp(centerX - x, 18, cardWidth - 18)) + "px");
+      layer.style.setProperty("--dr-arrow-y", Math.round(clamp(centerY - y, 18, cardHeight - 18)) + "px");
     }
 
-    function onShapeEnter(shape, lot) {
-      hoveredShape = shape;
-      clearHideTimer();
-      if (lockedShape && lockedShape !== shape) return true;
-      return open(shape, lot, false);
-    }
-
-    function onShapeLeave(shape) {
-      if (hoveredShape === shape) hoveredShape = null;
-      if (shape && shape !== lockedShape) setShapeExpanded(shape, false);
-      scheduleHide();
-    }
-
-    function toggle(shape, lot) {
-      clearHideTimer();
-      if (lockedShape === shape) {
-        shape.classList.remove("is-active");
-        setShapeExpanded(shape, false);
-        lockedShape = null;
-        closePopupNow();
-        return true;
-      }
-      return open(shape, lot, true);
-    }
-
-    function scheduleHide() {
-      clearHideTimer();
-      hideTimer = window.setTimeout(function () {
-        hideTimer = null;
-        if (lockedShape || hoveredShape || overPopup) return;
-        closePopupNow();
-      }, HIDE_DELAY_MS);
-    }
-
-    function closePopupNow() {
-      clearHideTimer();
-      overPopup = false;
-      if (popup) state.map.closePopup(popup);
-    }
-
-    function close() {
-      clearHideTimer();
-      hoveredShape = null;
-      overPopup = false;
-      if (lockedShape) {
-        lockedShape.classList.remove("is-active");
-        setShapeExpanded(lockedShape, false);
-      }
-      lockedShape = null;
-      closePopupNow();
-    }
-
-    function setShapeExpanded(shape, expanded) {
-      if (shape) shape.setAttribute("aria-expanded", expanded ? "true" : "false");
-    }
-
-    state.popupController = {
-      open: open,
+    state.lotCard = {
+      pin: pin,
       close: close,
     };
 
     return {
-      open: open,
-      close: close,
-      onShapeEnter: onShapeEnter,
-      onShapeLeave: onShapeLeave,
+      id: layer.id,
+      preview: preview,
+      endPreview: endPreview,
+      pin: pin,
       toggle: toggle,
+      close: close,
     };
   }
 
@@ -788,6 +870,9 @@
     }
     group.innerHTML = "";
 
+    // Measure every lot before inserting any dots; interleaving getBBox with DOM writes
+    // forces a fresh layout for each lot.
+    var dots = [];
     state.boundLots.forEach(function (lot) {
       var shape = getShapeForLot(state, lot);
       if (!shape || !lot) return;
@@ -795,17 +880,22 @@
       if (!status.color) return;
       var center = getShapeCenter(shape);
       if (!center) return;
+      dots.push({ lot: lot, color: status.color, center: center });
+    });
 
+    var fragment = document.createDocumentFragment();
+    dots.forEach(function (dot) {
       var circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-      circle.setAttribute("cx", center.x);
-      circle.setAttribute("cy", center.y);
+      circle.setAttribute("cx", dot.center.x);
+      circle.setAttribute("cy", dot.center.y);
       circle.setAttribute("r", config.statusDotRadius);
-      circle.setAttribute("fill", status.color);
+      circle.setAttribute("fill", dot.color);
       circle.setAttribute("stroke", "#ffffff");
       circle.setAttribute("stroke-width", Math.max(1, config.statusDotRadius * 0.25));
-      circle.setAttribute("data-dr-status-dot", lot.svgId || lot.slug || "");
-      group.appendChild(circle);
+      circle.setAttribute("data-dr-status-dot", dot.lot.svgId || dot.lot.slug || "");
+      fragment.appendChild(circle);
     });
+    group.appendChild(fragment);
   }
 
   function addLegend(state, config) {
@@ -902,7 +992,8 @@
     }, 0);
   }
 
-  function buildLotCardHtml(lot, config) {
+  function buildLotCardHtml(lot, config, options) {
+    var pinned = !!(options && options.pinned);
     var status = getStatusMeta(lot.status, config);
     var imageUrl = safeImageUrl(lot.imageUrl);
     var buttonUrl = safePublicUrl(lot.buttonUrl);
@@ -923,6 +1014,9 @@
       '" aria-label="' +
       escapeAttr(title) +
       '">';
+    if (pinned) {
+      html += '<button type="button" class="dr-lot-card__close" data-dr-card-close aria-label="Close">&times;</button>';
+    }
     html += '<div class="dr-lot-card__media">';
     if (imageUrl) {
       html += '<img class="dr-lot-card__image" src="' + escapeAttr(imageUrl) + '" alt="' + escapeAttr(title) + '" loading="lazy">';
@@ -944,7 +1038,11 @@
       html += "<div><dt>" + escapeHtml(row[0]) + "</dt><dd>" + escapeHtml(row[1]) + "</dd></div>";
     });
     html += "</dl>";
-    if (buttonUrl && lot.buttonText) {
+    // The hover preview ignores the pointer, so its link couldn't be clicked; it points
+    // the visitor at the pinned card instead.
+    if (buttonUrl && lot.buttonText && !pinned) {
+      html += '<p class="dr-lot-card__hint">Click the lot for ' + escapeHtml(lot.buttonText) + "</p>";
+    } else if (buttonUrl && lot.buttonText) {
       var external = /^https?:/i.test(buttonUrl);
       html +=
         '<a class="dr-lot-card__cta" href="' +
@@ -999,14 +1097,15 @@
     });
   }
 
-  function findSvgElementById(svgRoot, svgId) {
-    var key = normalizeSvgId(svgId);
-    if (!svgRoot || !key) return null;
+  function indexSvgElementsById(svgRoot) {
+    var lookup = Object.create(null);
+    if (!svgRoot) return lookup;
     var nodes = svgRoot.querySelectorAll("[id]");
     for (var i = 0; i < nodes.length; i += 1) {
-      if (nodes[i].getAttribute("id") === key) return nodes[i];
+      var id = nodes[i].getAttribute("id");
+      if (id && !lookup[id]) lookup[id] = nodes[i];
     }
-    return null;
+    return lookup;
   }
 
   function isClickableSvgShape(shape) {
@@ -1043,35 +1142,102 @@
     }
   }
 
-  function getPopupLatLng(shape, map) {
-    try {
-      var rect = shape.getBoundingClientRect();
-      var containerRect = map.getContainer().getBoundingClientRect();
-      var offset = -20;
-      var x = rect.left - containerRect.left + rect.width / 2;
-      var y = rect.top - containerRect.top - offset;
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        return map.containerPointToLatLng([x, y]);
+  // The map artwork is a Webflow-hosted image far larger than the map is usually shown
+  // (5464px wide). Webflow also publishes resized copies of each upload (name-p-800.avif,
+  // name-p-1600.avif, ...), so load the smallest copy that is sharp at the current zoom
+  // and step up to a larger one as the visitor zooms in.
+  function createBackgroundController(svg, mapEl, options) {
+    var image = findBackgroundImage(svg);
+    var originalUrl = image ? getImageHref(image) : "";
+    var enabled = isEnabled(firstDefined(options.responsiveBackground, mapEl.dataset.responsiveBackground));
+    var sources = enabled ? getWebflowImageSources(originalUrl) : [];
+    if (!sources.length) return { update: function () {} };
+
+    // Hold the download until update() knows how large the image is on screen.
+    clearImageHref(image);
+    var current = null;
+    var pending = null;
+
+    function update() {
+      var shownWidth = image.getBoundingClientRect().width;
+      var neededWidth = shownWidth ? shownWidth * Math.min(window.devicePixelRatio || 1, 2) : 1600;
+      var next = sources[sources.length - 1];
+      for (var i = 0; i < sources.length; i += 1) {
+        if (sources[i].width >= neededWidth) {
+          next = sources[i];
+          break;
+        }
       }
-    } catch (err) {
-      // Fall through to SVG-space center.
+      if (current && next.width <= current.width) return;
+      current = next;
+      show(next);
     }
-    var center = getShapeCenter(shape);
-    if (center && Number.isFinite(center.x) && Number.isFinite(center.y)) {
-      return window.L.latLng(center.y, center.x);
+
+    // Load the new copy in a second <image> above the current one and drop the old one
+    // once it has loaded, so zooming in never flashes an empty map.
+    function show(source) {
+      if (pending && pending.parentNode) pending.parentNode.removeChild(pending);
+      var replacement = image.cloneNode(false);
+      replacement.removeAttribute("id");
+      setImageHref(replacement, source.url);
+      pending = replacement;
+      replacement.addEventListener("load", function () {
+        if (pending !== replacement) return;
+        pending = null;
+        if (image.parentNode) image.parentNode.removeChild(image);
+        image = replacement;
+      });
+      replacement.addEventListener("error", function () {
+        if (pending !== replacement) return;
+        pending = null;
+        if (replacement.parentNode) replacement.parentNode.removeChild(replacement);
+        // Webflow only makes copies narrower than the upload; fall back to the original.
+        if (source.width !== Infinity) {
+          current = sources[sources.length - 1];
+          show(current);
+        }
+      });
+      image.parentNode.insertBefore(replacement, image.nextSibling);
     }
-    return map.getCenter();
+
+    return { update: update };
   }
 
-  function getShapeContainerPoint(mapEl, shape) {
-    if (!mapEl || !shape || typeof shape.getBoundingClientRect !== "function") return null;
-    var mapRect = mapEl.getBoundingClientRect();
-    var shapeRect = shape.getBoundingClientRect();
-    if (!shapeRect.width && !shapeRect.height) return null;
-    return {
-      x: shapeRect.left - mapRect.left + shapeRect.width / 2,
-      y: shapeRect.top - mapRect.top + shapeRect.height / 2,
-    };
+  function findBackgroundImage(svg) {
+    var best = null;
+    var bestArea = 0;
+    svg.querySelectorAll("image").forEach(function (image) {
+      var area = (parseLength(image.getAttribute("width")) || 0) * (parseLength(image.getAttribute("height")) || 0);
+      if (area > bestArea) {
+        best = image;
+        bestArea = area;
+      }
+    });
+    return best;
+  }
+
+  function getWebflowImageSources(url) {
+    var match = /^(https:\/\/[^/?#]*(?:website-files\.com|webflow\.com)\/[^?#]+?)(\.(?:avif|webp|png|jpe?g))$/i.exec(url || "");
+    if (!match || /-p-\d+$/.test(match[1])) return [];
+    var sources = WEBFLOW_IMAGE_WIDTHS.map(function (width) {
+      return { width: width, url: match[1] + "-p-" + width + match[2] };
+    });
+    sources.push({ width: Infinity, url: url });
+    return sources;
+  }
+
+  function getImageHref(image) {
+    return image.getAttribute("href") || image.getAttributeNS(XLINK_NS, "href") || "";
+  }
+
+  function clearImageHref(image) {
+    image.removeAttribute("href");
+    image.removeAttributeNS(XLINK_NS, "href");
+  }
+
+  function setImageHref(image, url) {
+    clearImageHref(image);
+    image.setAttributeNS(XLINK_NS, "xlink:href", url);
   }
 
   function parseJsonScript(id, root) {
@@ -1174,6 +1340,13 @@
     return null;
   }
 
+  // Options and data attributes are on unless set to "false", "0", or "no".
+  function isEnabled(value) {
+    if (value === null) return true;
+    var normalized = String(value).trim().toLowerCase();
+    return normalized !== "false" && normalized !== "0" && normalized !== "no";
+  }
+
   function stringField(value) {
     return value === undefined || value === null ? "" : String(value).trim();
   }
@@ -1218,13 +1391,24 @@
     style.id = "drmaps-base-styles";
     style.textContent = [
       ".dr-map{--lot-hover-fill:#f7d154;--lot-active-fill:#ffb703;--lot-stroke:#333333;--lot-stroke-width:1.5;position:relative;overflow:hidden;background:#f5f4f2}",
-      ".dr-map svg .dr-lot{cursor:pointer;pointer-events:all;transition:fill .15s ease,stroke .15s ease,opacity .15s ease}",
+      ".dr-map svg .dr-lot{cursor:pointer;pointer-events:fill;transition:fill .15s ease,stroke .15s ease,opacity .15s ease}",
       ".dr-map svg .dr-lot.is-hovered{fill:var(--lot-hover-fill)!important;stroke:var(--lot-stroke)!important;stroke-width:var(--lot-stroke-width)!important}",
       ".dr-map svg .dr-lot.is-active{fill:var(--lot-active-fill)!important;stroke:var(--lot-stroke)!important;stroke-width:calc(var(--lot-stroke-width) + .5)!important}",
-      ".dr-lot-popup-shell .leaflet-popup-content-wrapper{padding:0;border-radius:8px;overflow:hidden}",
-      ".dr-lot-popup-shell .leaflet-popup-content{margin:0;width:auto!important}",
-      ".dr-lot-popup-shell .leaflet-popup-tip{background:#fff}",
-      ".dr-lot-card{position:relative;width:min(340px,calc(100vw - 48px));max-height:min(520px,calc(100vh - 120px));overflow:auto;background:#fff;border:1px solid rgba(15,23,42,.12);border-radius:8px;box-shadow:inset 0 4px 0 var(--dr-status-color,#4fa5cc);font:14px/1.4 Arial,sans-serif;color:#1f2937}",
+      ".dr-lot-tip{position:absolute;left:0;top:0;z-index:1001;display:flex;flex-direction:column;max-width:calc(100% - 16px);max-height:calc(100% - 16px);pointer-events:none}",
+      ".dr-lot-tip[hidden]{display:none}",
+      ".dr-lot-tip.is-pinned{pointer-events:auto}",
+      ".dr-lot-tip.is-zooming{visibility:hidden}",
+      ".dr-lot-tip:focus{outline:0}",
+      ".dr-lot-tip::after{content:\"\";position:absolute;width:12px;height:12px;background:#fff;border:1px solid rgba(15,23,42,.12);transform:rotate(45deg)}",
+      ".dr-lot-tip[data-placement=top]::after{bottom:-7px;left:calc(var(--dr-arrow-x) - 7px);border-top:0;border-left:0}",
+      ".dr-lot-tip[data-placement=bottom]::after{top:-9px;left:calc(var(--dr-arrow-x) - 7px);border:0;background:var(--dr-status-color,#4fa5cc)}",
+      ".dr-lot-tip[data-placement=left]::after{right:-7px;top:calc(var(--dr-arrow-y) - 7px);border-bottom:0;border-left:0}",
+      ".dr-lot-tip[data-placement=right]::after{left:-7px;top:calc(var(--dr-arrow-y) - 7px);border-top:0;border-right:0}",
+      ".dr-lot-card{position:relative;width:min(340px,calc(100vw - 48px));max-width:100%;min-height:0;overflow:auto;background:#fff;border:1px solid rgba(15,23,42,.12);border-radius:8px;box-shadow:0 12px 32px rgba(15,23,42,.22),inset 0 4px 0 var(--dr-status-color,#4fa5cc);font:14px/1.4 Arial,sans-serif;color:#1f2937}",
+      ".dr-lot-card__close{position:absolute;top:10px;right:10px;z-index:1;display:grid;place-items:center;width:30px;height:30px;padding:0;border:0;border-radius:999px;background:rgba(255,255,255,.92);color:#334155;font:400 22px/1 Arial,sans-serif;cursor:pointer}",
+      ".dr-lot-card__close:hover{background:#fff;color:#0f172a}",
+      ".dr-lot-card__close:focus-visible{outline:2px solid var(--dr-status-color,#4fa5cc);outline-offset:1px}",
+      ".dr-lot-card__hint{margin:16px 0 0;color:#64748b;font-size:12px;font-weight:700}",
       ".dr-lot-card__media{position:relative;height:48px;background:linear-gradient(135deg,rgba(15,23,42,.08),rgba(79,165,204,.16))}",
       ".dr-lot-card__image,.dr-lot-card__avatar{position:absolute;left:22px;top:18px;width:82px;height:82px;border-radius:999px;border:4px solid #fff;box-shadow:0 10px 20px rgba(15,23,42,.18);background:#eef2f7}",
       ".dr-lot-card__image{display:block;object-fit:cover}",
