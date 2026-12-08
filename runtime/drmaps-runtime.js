@@ -1132,14 +1132,145 @@
     }, 100);
   }
 
+  // Where a lot's status dot goes (and where the map pans to). The middle of the bounding
+  // box lands on or past the lot line for wedge-shaped lots on crescents and corners, so
+  // use the point inside the shape that is furthest from its edges instead.
   function getShapeCenter(shape) {
     if (!shape || typeof shape.getBBox !== "function") return null;
+    if (shape.__drShapeCenter) return shape.__drShapeCenter;
+    var center = null;
     try {
       var box = shape.getBBox();
-      return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      // A hidden shape (display:none) measures 0x0 at the origin; drawing its dot there
+      // would put a stray dot in the map's corner.
+      if (box.width > 0 || box.height > 0) {
+        center = getVisualCenter(shape, box) || { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      }
+    } catch (err) {
+      center = null;
+    }
+    // Only remember a real answer: a shape measured before the map is laid out can still
+    // get its centre on a later call.
+    if (center) shape.__drShapeCenter = center;
+    return center;
+  }
+
+  function getVisualCenter(shape, box) {
+    if (typeof shape.getTotalLength !== "function" || typeof shape.getPointAtLength !== "function") return null;
+    try {
+      var length = shape.getTotalLength();
+      if (!(length > 0)) return null;
+      var count = Math.max(24, Math.min(96, Math.round(length / 4)));
+      var points = [];
+      for (var i = 0; i < count; i += 1) {
+        var point = shape.getPointAtLength((length * i) / count);
+        points.push([point.x, point.y]);
+      }
+      return findPoleOfInaccessibility(points, box, Math.max(box.width, box.height) / 100);
     } catch (err) {
       return null;
     }
+  }
+
+  // Grid search that keeps splitting the cells that could still hold a point further
+  // from the outline than the best found so far (the "polylabel" approach).
+  function findPoleOfInaccessibility(points, box, precision) {
+    var cellSize = Math.min(box.width, box.height);
+    if (!(cellSize > 0)) return null;
+
+    var cells = [];
+    var half = cellSize / 2;
+    for (var x = box.x; x < box.x + box.width; x += cellSize) {
+      for (var y = box.y; y < box.y + box.height; y += cellSize) {
+        cells.push(makePolygonCell(x + half, y + half, half, points));
+      }
+    }
+
+    var best = makePolygonCell(box.x + box.width / 2, box.y + box.height / 2, 0, points);
+    var centroid = getPolygonCentroid(points);
+    if (centroid) {
+      var centroidCell = makePolygonCell(centroid.x, centroid.y, 0, points);
+      if (centroidCell.distance > best.distance) best = centroidCell;
+    }
+
+    var guard = 0;
+    while (cells.length && guard < 5000) {
+      guard += 1;
+      var top = 0;
+      for (var i = 1; i < cells.length; i += 1) {
+        if (cells[i].potential > cells[top].potential) top = i;
+      }
+      var cell = cells[top];
+      cells[top] = cells[cells.length - 1];
+      cells.pop();
+
+      if (cell.distance > best.distance) best = cell;
+      if (cell.potential - best.distance <= precision) break;
+
+      half = cell.half / 2;
+      cells.push(
+        makePolygonCell(cell.x - half, cell.y - half, half, points),
+        makePolygonCell(cell.x + half, cell.y - half, half, points),
+        makePolygonCell(cell.x - half, cell.y + half, half, points),
+        makePolygonCell(cell.x + half, cell.y + half, half, points)
+      );
+    }
+
+    return best.distance > 0 ? { x: best.x, y: best.y } : null;
+  }
+
+  function makePolygonCell(x, y, half, points) {
+    var distance = getSignedDistanceToPolygon(x, y, points);
+    return { x: x, y: y, half: half, distance: distance, potential: distance + half * Math.SQRT2 };
+  }
+
+  // Positive inside the polygon, negative outside.
+  function getSignedDistanceToPolygon(x, y, points) {
+    var inside = false;
+    var minDistanceSq = Infinity;
+    for (var i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
+      var a = points[i];
+      var b = points[j];
+      if (a[1] > y !== b[1] > y && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) inside = !inside;
+      minDistanceSq = Math.min(minDistanceSq, getSegmentDistanceSq(x, y, a, b));
+    }
+    return (inside ? 1 : -1) * Math.sqrt(minDistanceSq);
+  }
+
+  function getSegmentDistanceSq(x, y, a, b) {
+    var px = a[0];
+    var py = a[1];
+    var dx = b[0] - px;
+    var dy = b[1] - py;
+    if (dx !== 0 || dy !== 0) {
+      var t = ((x - px) * dx + (y - py) * dy) / (dx * dx + dy * dy);
+      if (t > 1) {
+        px = b[0];
+        py = b[1];
+      } else if (t > 0) {
+        px += dx * t;
+        py += dy * t;
+      }
+    }
+    dx = x - px;
+    dy = y - py;
+    return dx * dx + dy * dy;
+  }
+
+  function getPolygonCentroid(points) {
+    var area = 0;
+    var x = 0;
+    var y = 0;
+    for (var i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
+      var a = points[i];
+      var b = points[j];
+      var cross = a[0] * b[1] - b[0] * a[1];
+      area += cross;
+      x += (a[0] + b[0]) * cross;
+      y += (a[1] + b[1]) * cross;
+    }
+    if (!area) return null;
+    return { x: x / (3 * area), y: y / (3 * area) };
   }
 
   // The map artwork is a Webflow-hosted image far larger than the map is usually shown
