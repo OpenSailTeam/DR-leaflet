@@ -873,12 +873,13 @@
     // Measure every lot before inserting any dots; interleaving getBBox with DOM writes
     // forces a fresh layout for each lot.
     var dots = [];
+    var minClearance = getStatusDotClearance(config.statusDotRadius);
     state.boundLots.forEach(function (lot) {
       var shape = getShapeForLot(state, lot);
       if (!shape || !lot) return;
       var status = getStatusMeta(lot.status, config);
       if (!status.color) return;
-      var center = getShapeCenter(shape);
+      var center = getShapeCenter(shape, minClearance);
       if (!center) return;
       dots.push({ lot: lot, color: status.color, center: center });
     });
@@ -1132,30 +1133,88 @@
     }, 100);
   }
 
-  // Where a lot's status dot goes (and where the map pans to). The middle of the bounding
-  // box lands on or past the lot line for wedge-shaped lots on crescents and corners, so
-  // use the point inside the shape that is furthest from its edges instead.
-  function getShapeCenter(shape) {
+  // Where a lot's status dot goes (and where the map pans to):
+  // 1. A position set on the SVG shape with data-dot-x / data-dot-y (SVG units), for the
+  //    odd lot where the automatic spot doesn't suit the artwork.
+  // 2. The middle of the bounding box, when the dot fits there without touching the lot
+  //    line. This keeps dots in neat rows on ordinary lots.
+  // 3. Otherwise (wedge-shaped lots on crescents and corners) the spot closest to the
+  //    middle of the box that is comfortably clear of the lot line.
+  function getShapeCenter(shape, minClearance) {
     if (!shape || typeof shape.getBBox !== "function") return null;
     if (shape.__drShapeCenter) return shape.__drShapeCenter;
+
+    var override = getDotOverride(shape);
+    if (override) {
+      shape.__drShapeCenter = override;
+      return override;
+    }
+
     var center = null;
     try {
       var box = shape.getBBox();
       // A hidden shape (display:none) measures 0x0 at the origin; drawing its dot there
       // would put a stray dot in the map's corner.
       if (box.width > 0 || box.height > 0) {
-        center = getVisualCenter(shape, box) || { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+        var boxCenter = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+        center = findClearDotPosition(shape, box, boxCenter, minClearance > 0 ? minClearance : 10) || boxCenter;
       }
     } catch (err) {
       center = null;
     }
     // Only remember a real answer: a shape measured before the map is laid out can still
-    // get its centre on a later call.
+    // get its position on a later call.
     if (center) shape.__drShapeCenter = center;
     return center;
   }
 
-  function getVisualCenter(shape, box) {
+  function getDotOverride(shape) {
+    var x = parseFloat(shape.getAttribute("data-dot-x"));
+    var y = parseFloat(shape.getAttribute("data-dot-y"));
+    return isFinite(x) && isFinite(y) ? { x: x, y: y } : null;
+  }
+
+  function getStatusDotClearance(radius) {
+    // Dot radius, half its white outline, and a little breathing room.
+    return radius + Math.max(1, radius * 0.25) / 2 + 2;
+  }
+
+  function findClearDotPosition(shape, box, boxCenter, minClearance) {
+    var outline = sampleShapeOutline(shape);
+    if (!outline) return null;
+    if (getSignedDistanceToPolygon(boxCenter.x, boxCenter.y, outline) >= minClearance) return boxCenter;
+
+    // Check a grid of spots centred on the middle of the box, so symmetric shapes keep
+    // their dot in the middle.
+    var steps = 24;
+    var stepX = box.width / (2 * steps);
+    var stepY = box.height / (2 * steps);
+    var candidates = [];
+    var maxClearance = -Infinity;
+    for (var i = -steps; i <= steps; i += 1) {
+      for (var j = -steps; j <= steps; j += 1) {
+        var x = boxCenter.x + i * stepX;
+        var y = boxCenter.y + j * stepY;
+        var clearance = getSignedDistanceToPolygon(x, y, outline);
+        if (clearance <= 0) continue;
+        candidates.push({ x: x, y: y, clearance: clearance, offset: (x - boxCenter.x) * (x - boxCenter.x) + (y - boxCenter.y) * (y - boxCenter.y) });
+        if (clearance > maxClearance) maxClearance = clearance;
+      }
+    }
+    if (!candidates.length) return null;
+
+    // Aim for real room around the dot (three quarters of the most the lot allows), not
+    // just the bare minimum, so it doesn't sit hard against the line.
+    var target = Math.min(maxClearance, Math.max(minClearance, maxClearance * 0.75)) - 0.01;
+    var best = null;
+    candidates.forEach(function (candidate) {
+      if (candidate.clearance < target) return;
+      if (!best || candidate.offset < best.offset) best = candidate;
+    });
+    return best ? { x: best.x, y: best.y } : null;
+  }
+
+  function sampleShapeOutline(shape) {
     if (typeof shape.getTotalLength !== "function" || typeof shape.getPointAtLength !== "function") return null;
     try {
       var length = shape.getTotalLength();
@@ -1166,62 +1225,10 @@
         var point = shape.getPointAtLength((length * i) / count);
         points.push([point.x, point.y]);
       }
-      return findPoleOfInaccessibility(points, box, Math.max(box.width, box.height) / 100);
+      return points;
     } catch (err) {
       return null;
     }
-  }
-
-  // Grid search that keeps splitting the cells that could still hold a point further
-  // from the outline than the best found so far (the "polylabel" approach).
-  function findPoleOfInaccessibility(points, box, precision) {
-    var cellSize = Math.min(box.width, box.height);
-    if (!(cellSize > 0)) return null;
-
-    var cells = [];
-    var half = cellSize / 2;
-    for (var x = box.x; x < box.x + box.width; x += cellSize) {
-      for (var y = box.y; y < box.y + box.height; y += cellSize) {
-        cells.push(makePolygonCell(x + half, y + half, half, points));
-      }
-    }
-
-    var best = makePolygonCell(box.x + box.width / 2, box.y + box.height / 2, 0, points);
-    var centroid = getPolygonCentroid(points);
-    if (centroid) {
-      var centroidCell = makePolygonCell(centroid.x, centroid.y, 0, points);
-      if (centroidCell.distance > best.distance) best = centroidCell;
-    }
-
-    var guard = 0;
-    while (cells.length && guard < 5000) {
-      guard += 1;
-      var top = 0;
-      for (var i = 1; i < cells.length; i += 1) {
-        if (cells[i].potential > cells[top].potential) top = i;
-      }
-      var cell = cells[top];
-      cells[top] = cells[cells.length - 1];
-      cells.pop();
-
-      if (cell.distance > best.distance) best = cell;
-      if (cell.potential - best.distance <= precision) break;
-
-      half = cell.half / 2;
-      cells.push(
-        makePolygonCell(cell.x - half, cell.y - half, half, points),
-        makePolygonCell(cell.x + half, cell.y - half, half, points),
-        makePolygonCell(cell.x - half, cell.y + half, half, points),
-        makePolygonCell(cell.x + half, cell.y + half, half, points)
-      );
-    }
-
-    return best.distance > 0 ? { x: best.x, y: best.y } : null;
-  }
-
-  function makePolygonCell(x, y, half, points) {
-    var distance = getSignedDistanceToPolygon(x, y, points);
-    return { x: x, y: y, half: half, distance: distance, potential: distance + half * Math.SQRT2 };
   }
 
   // Positive inside the polygon, negative outside.
@@ -1255,22 +1262,6 @@
     dx = x - px;
     dy = y - py;
     return dx * dx + dy * dy;
-  }
-
-  function getPolygonCentroid(points) {
-    var area = 0;
-    var x = 0;
-    var y = 0;
-    for (var i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
-      var a = points[i];
-      var b = points[j];
-      var cross = a[0] * b[1] - b[0] * a[1];
-      area += cross;
-      x += (a[0] + b[0]) * cross;
-      y += (a[1] + b[1]) * cross;
-    }
-    if (!area) return null;
-    return { x: x / (3 * area), y: y / (3 * area) };
   }
 
   // The map artwork is a Webflow-hosted image far larger than the map is usually shown

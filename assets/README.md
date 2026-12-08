@@ -16,3 +16,15 @@ Requirements:
 - Do not include Webflow API tokens, webhook URLs, private exports, or other secrets.
 
 The runtime still supports old `data-lot-slug` shapes as a fallback, but new production data should use CMS `svgId` assignments.
+
+## Status dot position
+
+Each lot's status dot goes in the middle of the shape's bounding box. When that spot is too close to the lot line (wedge-shaped lots on crescents and corners), the runtime moves the dot to the nearest spot with room around it.
+
+To place a lot's dot by hand, add `data-dot-x` and `data-dot-y` to the lot's shape, in SVG user units (the same coordinates as the shape's path):
+
+```xml
+<path id="path325" data-dot-x="1086" data-dot-y="88" d="..." />
+```
+
+In Inkscape, select the shape, open the XML Editor (Ctrl+Shift+X) and add the two attributes. Only add them where the automatic spot looks wrong.
